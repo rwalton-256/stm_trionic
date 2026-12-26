@@ -31,7 +31,7 @@ set_target_properties(freertos_sim PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # ---- the Python module: firmware tasks + timer model + board, one simulated clock ----
 pybind11_add_module(ecusim py/ecusim.cpp
     ${FW}/src/crank.cpp ${FW}/src/outputs.cpp ${FW}/src/fuel.cpp ${FW}/src/fuel_task.cpp
-    ${FW}/src/power.cpp ${FW}/src/ts_link.cpp ${FW}/src/settings.cpp
+    ${FW}/src/power.cpp ${FW}/src/ts_link.cpp ${FW}/src/settings.cpp ${FW}/src/cylsync.cpp ${FW}/src/trace.cpp
     model/periph.cpp model/board.cpp net/sockets_shim.cpp)
 target_include_directories(ecusim PRIVATE net fake model ${FW}/include)
 target_link_libraries(ecusim PRIVATE freertos_sim)
@@ -46,6 +46,15 @@ foreach(f ${TEST_FILES})
     set_tests_properties(${name} PROPERTIES TIMEOUT 600 ENVIRONMENT
         "PYTHONPATH=$<TARGET_FILE_DIR:ecusim>:${CMAKE_CURRENT_SOURCE_DIR}/engine")
 endforeach()
+
+# ---- native C++ unit tests (pure logic, no simulator) ----
+add_executable(test_cylsync tests/test_cylsync.cpp ${FW}/src/cylsync.cpp)
+target_include_directories(test_cylsync PRIVATE ${FW}/include)
+add_test(NAME test_cylsync COMMAND test_cylsync)
+add_executable(test_trace_trigger tests/test_trace_trigger.cpp ${FW}/src/trace.cpp)
+target_include_directories(test_trace_trigger PRIVATE ${FW}/include)
+target_compile_definitions(test_trace_trigger PRIVATE STM_TRIONIC_SIM)
+add_test(NAME test_trace_trigger COMMAND test_trace_trigger)
 
 # test_simloop measures real-time pacing, so it must not share the CPU with other sims under -j.
 foreach(serial test_simloop test_autodrive test_status)

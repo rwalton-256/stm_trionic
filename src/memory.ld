@@ -169,6 +169,15 @@ SECTIONS
     . = ALIGN(8);
   } >RAM
 
+  /* CCM RAM: CPU-only (no DMA), never initialised by startup code. Trace ring buffer. */
+  .ccmram (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.ccmram)
+    *(.ccmram*)
+    . = ALIGN(4);
+  } >CCMRAM
+
   /* Remove information from the compiler libraries */
   /DISCARD/ :
   {

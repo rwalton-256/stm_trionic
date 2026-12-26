@@ -22,9 +22,14 @@ namespace crank
         volatile uint16_t gap_mismatch;  // gap arrived after the wrong number of teeth
         volatile uint16_t overcount;     // more teeth than the wheel has, no gap seen
         volatile uint16_t stopped;       // ~131 ms with no tooth at all
+        volatile uint16_t comb_lost_edges; // combustion pulse edge overwritten before the ISR read it
         volatile bool     simulating;    // teeth come from the internal simulator, not PA6
     };
     extern Status status;
 
     void init();
+
+    // TIM3 time extended to 32 bits (1 us ticks, wraps every ~71 min). Same clock as the crank
+    // and combustion captures. Call from interrupt context at TIM3 priority or with it masked.
+    uint32_t now32();
 }

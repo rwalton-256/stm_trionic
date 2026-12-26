@@ -23,7 +23,8 @@ struct __attribute__((packed)) TunePage1
     uint16_t inj_pw_us;         // 27: fixed injector pulse width
     uint16_t inj_angle;         // 29: injection start, deg BTDC of each pair
     uint16_t rev_limit;         // 31: rpm, hard cut
-    uint8_t  outputs_enable;    // 33: bit0 injectors, bit1 spark (0 = nothing fires)
+    uint8_t  outputs_enable;    // 33: bit0 injectors, bit1 spark (0 = nothing fires),
+                                //     bit2 sequential spark, bit3 sequential injection (once cylsync is synced)
     uint16_t sim_rpm;           // 34: internal crank simulator, 0 = off (use the real sensor)
     uint8_t  bench_ign;         // 36: bench only: act as if +15 were on (resets at power-up)
     uint8_t  fuel_mode;         // 37: 0 = fixed inj_pw_us, 1 = speed-density (fuel.cpp)

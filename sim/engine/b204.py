@@ -13,6 +13,7 @@ import numpy as np
 
 R_AIR = 287.05          # J/(kg K)
 LHV   = 43.0e6          # J/kg, petrol
+TDC_DEG = (0.0, 540.0, 180.0, 360.0)     # cyl 1..4 compression TDC in the 720 cycle, order 1-3-4-2
 STOICH = 14.7
 FIRING_ORDER = (0, 2, 3, 1)  # cylinders 1,3,4,2 (0-based)
 
@@ -72,6 +73,8 @@ class Engine:
         self.rng = np.random.default_rng(self.seed)
         self.fuel_kg = [0.0] * self.p.cylinders          # fuel delivered for the next event
         self.spark_deg = [10.0] * self.p.cylinders
+        self.spark_armed = [False] * self.p.cylinders    # a spark landed on this cylinder's compression stroke
+        self.no_spark = [0] * self.p.cylinders           # fuelled events with no spark on compression
         self.next_fire = 0                               # index into FIRING_ORDER
         self.lambda_true = 1.0
         self._wb_queue = []                              # (time, lambda)
@@ -79,6 +82,7 @@ class Engine:
         self.t = 0.0
         self.last_torque = 0.0
         self.misfires = 0
+        self.last_burned = False
         self.events = []                                 # (t, cyl, air_kg, fuel_kg, lambda, torque_nm)
 
     # ---- inputs from the ECU ------------------------------------------------------------
@@ -89,7 +93,24 @@ class Engine:
         self.fuel_kg[cyl] += open_s * self.p.inj_flow * self.p.inj_spread[cyl]
 
     def spark(self, cyl: int, advance_deg: float):
+        """Spark on `cyl`'s compression stroke, `advance_deg` before its TDC (crude callers)."""
         self.spark_deg[cyl] = advance_deg
+        self.spark_armed[cyl] = True
+
+    def spark_at(self, cyl: int, angle_deg: float):
+        """Coil `cyl` fired at crank angle `angle_deg` (0..720 cycle). Only a spark in the window
+        around this cylinder's compression TDC lights the charge; one on the exhaust stroke (the
+        wasted half of a pair, or a sequential spark with the phase wrong) does nothing.
+        Returns the advance in degrees BTDC, or None if it wasn't on compression."""
+        to_tdc = (TDC_DEG[cyl] - angle_deg) % 720.0
+        if to_tdc < 180.0:
+            adv = to_tdc
+        elif to_tdc > 690.0:
+            adv = to_tdc - 720.0                     # just after TDC (retarded)
+        else:
+            return None
+        self.spark(cyl, adv)
+        return adv
 
     # ---- outputs for the ECU ------------------------------------------------------------
     @property
@@ -109,10 +130,16 @@ class Engine:
         air = self._air_per_cyl()
         fuel = self.fuel_kg[cyl]
         self.fuel_kg[cyl] = 0.0
+        sparked = self.spark_armed[cyl]
+        self.spark_armed[cyl] = False
         no_fuel = fuel <= 1e-9              # injectors cut (overrun): no combustion, not a misfire
         lam = (air / fuel / STOICH) if fuel > 0 else 99.0
         torque = 0.0
-        if self.p.rich_misfire < lam < self.p.lean_misfire and self.rpm > 50:
+        self.last_burned = False
+        if not sparked and not no_fuel:
+            self.no_spark[cyl] += 1         # charge goes out the exhaust unburned
+        if sparked and self.p.rich_misfire < lam < self.p.lean_misfire and self.rpm > 50:
+            self.last_burned = True
             burned = min(fuel, air / STOICH)
             mbt = self.p.mbt_base_deg + self.p.mbt_per_krpm * self.rpm / 1000.0
             spark_eff = max(0.0, 1.0 - 0.0006 * (self.spark_deg[cyl] - mbt) ** 2)   # ~ -6% at 10 deg off

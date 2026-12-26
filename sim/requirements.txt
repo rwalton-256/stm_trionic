@@ -1,3 +1,6 @@
 # Python packages for the simulation (Ubuntu 24.04 / Python 3.12)
 numpy
 pytest
+# ecuscope GUI (not needed for tests)
+PySide6
+pyqtgraph

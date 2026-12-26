@@ -11,6 +11,7 @@ import math
 import ecusim
 from b204 import Engine
 from vehicle import Drivetrain
+from ecurig import EcuRig
 
 TDC = (0.0, 540.0, 180.0, 360.0)        # cyl 1..4 TDC (compression) in the 720 deg cycle, order 1-3-4-2
 GEAR_NAMES = {-1: "R", 0: "N", 1: "1", 2: "2", 3: "3", 4: "4", 5: "5"}
@@ -45,16 +46,27 @@ class World:
         ecusim.set_closed_loop(self.closed_loop, self.learn)
         self.e = Engine()
         self.v = Drivetrain()
-        self.t_us = float(ecusim.now_us())
-        self._inj_on = {}
-        self._spk_on = {}
+        self.rig = EcuRig(self.e, self.trigger_angle)
+        self.rig.on_inj = self._log_inj
+        self.rig.on_spark = self._log_spark
         self._next_sensor_us = self.t_us
         # recent events over the last engine cycle, for the timing view
         self.inj = [[] for _ in range(4)]   # (start_deg, dur_deg, dur_us, t_us)
-        self.spk = [[] for _ in range(4)]   # (fire_deg, advance_deg, t_us)
+        self.spk = [[] for _ in range(4)]   # (fire_deg, advance_deg or None if wasted, t_us)
         self.sim_time = 0.0
-        self._teeth = [((k * 6.0 - self.trigger_angle) % 360.0, k) for k in range(58)]
         self._warm_start()
+
+    @property
+    def t_us(self): return self.rig.t_us
+
+    def _log_inj(self, cyl, ton, toff):
+        e, us = self.e, toff - ton
+        start = (e.angle - e.rpm * 6.0 * (self.t_us - ton) * 1e-6) % 720.0
+        self.inj[cyl].append((start, e.rpm * 6.0 * us * 1e-6, us, self.t_us))
+
+    def _log_spark(self, cyl, t, ang, adv):
+        # adv None = wasted spark (exhaust stroke); kept so the view shows it disappear under sequential
+        self.spk[cyl].append((ang, adv, self.t_us))
 
     def _warm_start(self):
         for _ in range(int(2.0 / self.engine_dt)):
@@ -78,39 +90,7 @@ class World:
         e.load_nm = Tc
         e.throttle = c.throttle
 
-        a0 = e.angle % 360.0
-        e.step(self.engine_dt)
-        self.t_us += self.engine_dt * 1e6
-        a1 = e.angle % 360.0
-        sweep = (a1 - a0) % 360.0
-
-        if sweep > 0:
-            hits = sorted(d for d in ((ang - a0) % 360.0 for ang, _ in self._teeth) if 0 < d <= sweep)
-            for d in hits:
-                t = self.t_us - self.engine_dt * 1e6 * (1 - d / sweep)
-                ecusim.advance_to(int(t))
-                ecusim.crank_edge()
-        ecusim.advance_to(int(self.t_us))
-
-        for (t, kind, cyl, on) in ecusim.take_edges():
-            if kind == "inj":
-                if on:
-                    self._inj_on[cyl] = t
-                elif cyl in self._inj_on:
-                    ton = self._inj_on.pop(cyl)
-                    us = t - ton
-                    e.inject(cyl, us * 1e-6)
-                    start = (e.angle - e.rpm * 6.0 * (self.t_us - ton) * 1e-6) % 720.0
-                    self.inj[cyl].append((start, e.rpm * 6.0 * us * 1e-6, us, self.t_us))
-            else:  # spark
-                if on:
-                    self._spk_on[cyl] = t
-                    ang = e.angle - e.rpm * 6.0 * (self.t_us - t) * 1e-6
-                    adv = (TDC[cyl] - ang) % 360.0
-                    if adv > 180.0:
-                        adv -= 360.0
-                    e.spark(cyl, adv)
-                    self.spk[cyl].append((ang % 720.0, adv, self.t_us))
+        self.rig.step(self.engine_dt)
 
         if self.t_us >= self._next_sensor_us:
             ecusim.set_sensors(map_kpa=e.map_kpa, iat_c=self.iat_c, clt_c=e.clt_c,
@@ -155,7 +135,7 @@ class World:
         torque = max(0.0, self.e.last_torque)
         slip_rpm = self.v.slip * 60.0 / (2 * math.pi)
         last_inj = [(lst[-1][2] if lst else 0.0) for lst in self.inj]       # us
-        last_adv = [(lst[-1][1] if lst else 0.0) for lst in self.spk]       # deg
+        last_adv = [next((x[1] for x in reversed(lst) if x[1] is not None), 0.0) for lst in self.spk]       # deg
         return dict(
             rpm=self.e.rpm, ecu_rpm=cr["rpm"], synced=cr["synced"],
             speed_mph=self.v.speed_kph / KPH_PER_MPH, speed_kph=self.v.speed_kph,
@@ -167,7 +147,7 @@ class World:
             trim=fu["trim"], ve=fu["ve"], closed_loop=fu["closed_loop"], learning=fu["learning"],
             cranking=fu["cranking"], dfco=fu["dfco"], iat_c=self.iat_c, clt_c=self.e.clt_c, battery_v=self.e.battery_v,
             torque_nm=torque, power_kw=torque * w / 1000.0, sparks=ou["sparks"],
-            injections=ou["injections"], rev_limited=ou["rev_limited"], misfires=self.e.misfires,
+            injections=ou["injections"], rev_limited=ou["rev_limited"], misfires=self.e.misfires, no_spark=list(self.e.no_spark), cyl_sync=ecusim.cylsync_status()["state"],
             power_state=po["state"], outputs_allowed=po["outputs_allowed"], distance_m=self.v.distance,
             inj=[list(x) for x in self.inj], spk=[list(x) for x in self.spk], tdc=TDC,
             last_inj_us=last_inj, last_adv_deg=last_adv, sim_time=self.sim_time, ts_port=ecusim.ts_port(),

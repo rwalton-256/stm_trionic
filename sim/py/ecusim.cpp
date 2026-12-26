@@ -11,6 +11,7 @@
 #include "board.hpp"
 #include "lockstep.hpp"
 #include "crank.hpp"
+#include "cylsync.hpp"
 #include "outputs.hpp"
 #include "fuel.hpp"
 #include "power.hpp"
@@ -67,6 +68,9 @@ PYBIND11_MODULE(ecusim, m)
 
     // ---- engine I/O ----
     m.def("crank_edge", [] { need_started(); sim::crank_edge(); }, "A crank tooth edge on PA6 now");
+    m.def("comb_edge", [](int line, int level) { need_started(); sim::comb_edge(line, level); },
+          py::arg("line"), py::arg("level") = 1,
+          "DI cassette combustion line goes to `level` now: line 0 = pin 17 (cyl 1/2, PB0), 1 = pin 18 (cyl 3/4, PB1)");
     m.def("set_ignition", &set_ignition, "+15 input (PG12)");
     m.def("take_edges", [] {
         auto& e = sim::edges();
@@ -158,8 +162,29 @@ PYBIND11_MODULE(ecusim, m)
     m.def("crank_status", [] {
         const auto& c = crank::status;
         return py::dict(py::arg("rpm") = int(c.rpm), py::arg("synced") = bool(c.synced),
-                        py::arg("tooth") = int(c.tooth), py::arg("sync_losses") = int(c.sync_losses));
+                        py::arg("tooth") = int(c.tooth), py::arg("sync_losses") = int(c.sync_losses),
+                        py::arg("revs") = int(c.revs));
     });
+    m.def("cylsync_status", [] {
+        static const char* names[] = { "unsynced", "candidate", "synced" };
+        const auto& s = cylsync::status;
+        std::vector<int> burns(s.burns, s.burns + 4), misfires(s.misfires, s.misfires + 4);
+        return py::dict(py::arg("state") = names[int(s.state)], py::arg("phase") = int(s.phase),
+                        py::arg("votes") = int(s.votes), py::arg("syncs") = int(s.syncs),
+                        py::arg("losses") = int(s.losses), py::arg("resets") = int(s.resets),
+                        py::arg("ambiguous") = int(s.ambiguous), py::arg("late_edges") = int(s.late_edges),
+                        py::arg("burns") = burns, py::arg("misfires") = misfires,
+                        py::arg("silent_losses") = int(s.silent_losses));
+    }, "Cylinder phase sync from the combustion lines (cylsync.hpp)");
+    m.def("cylsync_force_phase", [](int phase) {
+        cylsync::status.state = cylsync::State::Synced;
+        cylsync::status.phase = int8_t(phase & 1);
+        cylsync::status.wrong = 0;
+        cylsync::status.silent = 0;
+    }, py::arg("phase"), "Test hook: claim sync with this phase (e.g. the wrong one)");
+    m.def("cylsync_firing_cylinder", [](int pair, int parity) {
+        return int(cylsync::firing_cylinder(pair ? cylsync::PAIR_B : cylsync::PAIR_A, uint8_t(parity)));
+    }, py::arg("pair"), py::arg("rev_parity"), "Cylinder 1..4 on compression at that pair event, 0 if unsynced");
     m.def("fuel_status", [] {
         const auto& f = fuel::status;
         return py::dict(py::arg("pw_us") = int(f.pw_us), py::arg("ve") = f.ve_x10 / 10.0,
@@ -171,7 +196,10 @@ PYBIND11_MODULE(ecusim, m)
         const auto& o = outputs::status;
         return py::dict(py::arg("sparks") = int(o.sparks), py::arg("injections") = int(o.injections),
                         py::arg("overlaps") = int(o.overlaps), py::arg("spark_skipped") = int(o.spark_skipped),
-                        py::arg("rev_limited") = bool(o.rev_limited));
+                        py::arg("rev_limited") = bool(o.rev_limited),
+                        py::arg("comb_lost_edges") = int(crank::status.comb_lost_edges),
+                        py::arg("sequential_spark") = bool(o.sequential_spark),
+                        py::arg("sequential_fuel") = bool(o.sequential_fuel));
     });
     m.def("power_status", [] {
         static const char* names[] = { "boot", "ign_on", "ign_off", "sleeping" };

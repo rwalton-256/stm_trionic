@@ -18,6 +18,7 @@ namespace sim
     uint64_t now();
     void     advance_to(uint64_t t_us);      // runs every compare match / wrap on the way
     void     crank_edge();                   // a crank tooth edge on PA6 at now()
+    void     comb_edge(int line, int level);  // combustion line edge at now(): 0 = pin 17 (PB0), 1 = pin 18 (PB1)
     std::vector<Edge>& edges();              // output edges seen so far
 
     // Test hooks into stubs (power / tune) so outputs are allowed to fire.

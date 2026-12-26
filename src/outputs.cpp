@@ -9,10 +9,12 @@
 // timer's own counter at arm time, so the timers don't need to be synchronised.
 #include <stm32f4xx_hal.h>
 #include "outputs.hpp"
+#include "trace.hpp"
 #include "crank.hpp"
 #include "tune.hpp"
 #include "power.hpp"
 #include "fuel.hpp"
+#include "cylsync.hpp"
 
 namespace outputs
 {
@@ -36,6 +38,11 @@ namespace outputs
     // Firing order 1-3-4-2, wasted spark: pair A = cylinders 1+4 at 0 deg, pair B = 3+2 at 180 deg.
     struct Pair { uint8_t a, b; uint16_t tdc_deg; };
     static constexpr Pair PAIRS[2] = { { 0, 3, 0 }, { 2, 1, 180 } };
+
+    // Coil whose release opens the cylsync combustion window (one per spark event).
+    static volatile bool notify[4];
+    static constexpr cylsync::Pair PAIR_OF[4] = { cylsync::PAIR_A, cylsync::PAIR_B, cylsync::PAIR_B, cylsync::PAIR_A };
+    static constexpr uint8_t PARTNER[4] = { 3, 2, 1, 0 };     // other cylinder of the pair (0-based)
 
     static uint32_t last_spark_end_cyc;   // DWT cycle count when the last trigger was released
     static bool     spark_ever_fired;
@@ -66,7 +73,13 @@ namespace outputs
     // Arm a pulse starting `delay` us from now, `width` us long.
     static bool arm(Channel& c, uint32_t delay, uint16_t width)
     {
-        if (c.phase != IDLE) { status.overlaps++; return false; }
+        if (c.phase != IDLE)
+        {
+            status.overlaps++;
+            trace::log(trace::CH_SKIP, trace::SKIP_BUSY, crank::now32(),
+                       uint16_t((c.tim == TIM1 ? trace::CH_IGN1 : trace::CH_INJ1) + c.ch));
+            return false;
+        }
         if (delay < 5) delay = 5;                          // must land in the future, safely
         c.width = width;
         ccr(c) = uint16_t(c.tim->CNT + delay);
@@ -80,19 +93,35 @@ namespace outputs
     // Compare interrupt for one channel: start edge -> program the end; end edge -> done.
     static void on_compare(Channel& c, bool is_spark)
     {
+        // Trace: back-date the edge to its compare match on the crank clock (same 1 us tick).
+        auto edge = [&](uint8_t level)
+        {
+            uint32_t t = crank::now32() - uint16_t(c.tim->CNT - uint16_t(ccr(c)));
+            uint8_t  ch = uint8_t((is_spark ? trace::CH_IGN1 : trace::CH_INJ1) + c.ch);
+            trace::log(ch, level, t);
+        };
         if (c.phase == ARMED)
         {
+            edge(1);
+            // Spark released on the first coil of a wasted pair: open the window in which the
+            // cassette reports which cylinder of the pair burned (cylsync.hpp).
+            if (is_spark && notify[c.ch])
+            {
+                notify[c.ch] = false;
+                cylsync::on_spark(PAIR_OF[c.ch], uint8_t(crank::status.revs & 1), crank::now32());
+            }
             uint16_t start = uint16_t(ccr(c));
             ccr(c) = uint16_t(start + c.width);
             set_mode(c, OC_INACTIVE_ON_MATCH);
             c.phase = ON;
             // If we were too slow and the end time already passed, end it now rather than
             // leaving the output on for a whole 65 ms timer wrap.
-            if (uint16_t(c.tim->CNT - start) >= c.width) { force_off(c); goto ended; }
+            if (uint16_t(c.tim->CNT - start) >= c.width) { edge(0); force_off(c); goto ended; }
             return;
         }
         if (c.phase == ON)
         {
+            edge(0);
             force_off(c);
             goto ended;
         }
@@ -178,8 +207,11 @@ namespace outputs
 
         // Rev limiter: hard cut with 200 rpm hysteresis
         uint32_t limit = t.rev_limit ? t.rev_limit : 6000;
+        bool was_limited = status.rev_limited;
         if (rpm > limit)              status.rev_limited = true;
         else if (rpm + 200 < limit)   status.rev_limited = false;
+        if (status.rev_limited != was_limited)          // aux 1 = cut starts, 0 = ends
+            trace::log(trace::CH_SKIP, trace::SKIP_REV_LIMIT, crank::now32(), status.rev_limited);
         if (status.rev_limited || period == 0) return;
 
         bool fuel  = t.outputs_enable & 1;
@@ -193,6 +225,27 @@ namespace outputs
 
         // Time already gone since the tooth edge (we're a few us into the interrupt)
         uint32_t elapsed = uint16_t(TIM3->CNT - capture);
+
+        // Sequential once the cylinder phase is known; wasted/batch until then and on any loss.
+        bool synced   = cylsync::status.state == cylsync::State::Synced;
+        bool seq_spk  = synced && (t.outputs_enable & 4);
+        bool seq_inj  = synced && (t.outputs_enable & 8);
+        if (seq_spk != status.sequential_spark || seq_inj != status.sequential_fuel)
+            trace::log(trace::CH_MODE, uint8_t(seq_spk | (seq_inj << 1)), crank::now32());
+        status.sequential_spark = seq_spk;
+        status.sequential_fuel  = seq_inj;
+
+        // Revolution parity at `ahead` degrees from this tooth. crank::status.revs counts gaps
+        // (tooth 1, `trigger_angle` BTDC cyl 1), so the parity flips when that point is passed.
+        float pos = forward(forward(0.0f, -float(t.trigger_angle)), tooth_deg);   // deg since tooth 1
+        auto parity_at = [&](float ahead) -> uint8_t
+        {
+            float a = pos + ahead;
+            uint32_t k = a < 0.0f ? 0u : uint32_t(a / 360.0f);
+            return uint8_t((crank::status.revs + k) & 1);
+        };
+
+        cylsync::expect_burns(fuel && fuel::pulse_us() >= 100);
 
         for (const Pair& p : PAIRS)
         {
@@ -209,15 +262,28 @@ namespace outputs
                     if (spark_ever_fired && since + delay < 2500u)
                     {
                         status.spark_skipped++;
+                        trace::log(trace::CH_SKIP, trace::SKIP_RECHARGE, crank::now32(), uint16_t(trace::CH_IGN1 + p.a));
                     }
                     else
                     {
                         uint16_t w = t.spark_pulse_us;
                         if (w < 500)  w = 500;             // cassette needs >= ~500 us low
                         if (w > 2000) w = 2000;
-                        bool a = arm(ign[p.a], delay, w);
-                        bool b = arm(ign[p.b], delay, w);
-                        if (a || b) status.sparks++;
+                        if (seq_spk)
+                        {
+                            // only the cylinder on compression at this pair's TDC
+                            uint8_t cyl = cylsync::firing_cylinder(cylsync::Pair(&p - PAIRS),
+                                                                   parity_at(d + float(int8_t(t.advance))));
+                            if (cyl && arm(ign[cyl - 1], delay, w)) { notify[cyl - 1] = true; status.sparks++; }
+                        }
+                        else
+                        {
+                            bool a = arm(ign[p.a], delay, w);
+                            bool b = arm(ign[p.b], delay, w);
+                            if (a) notify[p.a] = true;
+                            else if (b) notify[p.b] = true;
+                            if (a || b) status.sparks++;
+                        }
                     }
                 }
             }
@@ -231,14 +297,31 @@ namespace outputs
                 {
                     uint32_t delay = uint32_t(d * us_per_deg);
                     delay = delay > elapsed ? delay - elapsed : 0;
-                    // Never longer than 85% of a revolution (or the 16-bit timer)
                     uint32_t rev_us = period * crank::TOOTH_POSITIONS;
-                    uint32_t w = pw_cmd;
-                    if (w > rev_us * 85 / 100) w = rev_us * 85 / 100;
-                    if (w > 60000) w = 60000;
-                    bool a = arm(inj[p.a], delay, uint16_t(w));
-                    bool b = arm(inj[p.b], delay, uint16_t(w));
-                    if (a || b) status.injections++;
+                    if (seq_inj)
+                    {
+                        // One squirt per cycle carrying all the fuel: squirts x open time + one dead time.
+                        // Goes to the pair's cylinder that is NOT on compression at the coming TDC:
+                        // its intake stroke starts there.
+                        uint32_t dead = fuel::status.dead_us;
+                        uint32_t n    = fuel::tables.squirts_per_cycle ? fuel::tables.squirts_per_cycle : 1;
+                        uint32_t w    = pw_cmd > dead ? (pw_cmd - dead) * n + dead : pw_cmd;
+                        if (w > rev_us * 2 * 85 / 100) w = rev_us * 2 * 85 / 100;   // 85% of a cycle
+                        if (w > 60000) w = 60000;
+                        uint8_t cyl = cylsync::firing_cylinder(cylsync::Pair(&p - PAIRS),
+                                                               parity_at(d + float(t.inj_angle)));
+                        if (cyl && arm(inj[PARTNER[cyl - 1]], delay, uint16_t(w))) status.injections++;
+                    }
+                    else
+                    {
+                        // Never longer than 85% of a revolution (or the 16-bit timer)
+                        uint32_t w = pw_cmd;
+                        if (w > rev_us * 85 / 100) w = rev_us * 85 / 100;
+                        if (w > 60000) w = 60000;
+                        bool a = arm(inj[p.a], delay, uint16_t(w));
+                        bool b = arm(inj[p.b], delay, uint16_t(w));
+                        if (a || b) status.injections++;
+                    }
                 }
             }
         }

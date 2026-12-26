@@ -35,7 +35,7 @@ namespace fuel
         uint8_t  trim_limit_pct;            // +-%
         uint8_t  cl_gain_x100;              // integral gain, 1/s x100
         uint8_t  learn_rate_x100;           // fraction of trim moved into VE per second x100
-        uint8_t  cl_min_clt;                // C + 40
+        uint8_t  cl_min_clt;                // C + 40: VE learning only above this (trim runs cold)
     };
     static_assert(sizeof(Tables) == 2 * (VE_RPM + VE_MAP + VE_MAP * VE_RPM + AFR_N + 2 * DEAD_N + 5) + AFR_N + 6,
                   "Tables must have no padding");
@@ -57,7 +57,8 @@ namespace fuel
 
     struct Status
     {
-        volatile uint16_t pw_us;            // what the scheduler uses
+        volatile uint16_t pw_us;            // what the scheduler uses (per squirt, batch)
+        volatile uint16_t dead_us;          // injector dead time inside pw_us
         volatile uint16_t ve_x10;
         volatile uint16_t afr_target_x10;
         volatile int16_t  trim_x1000;       // 1000 = no correction

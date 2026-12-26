@@ -121,6 +121,24 @@ namespace sim
         }
     }
 
+    void comb_edge(int line, int level)
+    {
+        // Pin level first (the ISR reads it), then capture if CCER selects this edge:
+        // P=0 NP=0 rising, P=1 NP=0 falling, P=1 NP=1 both.
+        uint32_t pin = line ? GPIO_PIN_1 : GPIO_PIN_0;
+        if (level) sim_gpiob.IDR |= pin; else sim_gpiob.IDR &= ~pin;
+        uint32_t ccer = sim_tim3.CCER;
+        bool P  = ccer & (line ? TIM_CCER_CC4P : TIM_CCER_CC3P);
+        bool NP = ccer & (line ? TIM_CCER_CC4NP : TIM_CCER_CC3NP);
+        bool hit = (P && NP) || (level ? !P : P);
+        if (!hit) return;
+        uint32_t flag = line ? TIM_SR_CC4IF : TIM_SR_CC3IF;
+        (line ? sim_tim3.CCR4 : sim_tim3.CCR3) = uint16_t(t);
+        sim_tim3.SR.hw_set(flag);
+        if (sim_tim3.DIER & flag) { TIM3_IRQHandler(); apply_forced(); }   // CCxIE and CCxIF share bit positions
+        sim_tim3.SR.hw_clear(flag);   // reading CCRx clears it on hardware
+    }
+
     void crank_edge()
     {
         sim_tim3.CCR1 = uint16_t(t);

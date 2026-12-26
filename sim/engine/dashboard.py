@@ -223,11 +223,13 @@ class Dashboard:
                     pygame.draw.rect(self.scr, col, (gx(a), ly + 6, max(2, (b - a) / 720.0 * aw), lane_h - 18),
                                      border_radius=3)
             for (fire, adv, _t) in t["spk"][cyl]:
-                pygame.draw.line(self.scr, RED, (gx(fire), ly + 2), (gx(fire), ly + lane_h - 4), 2)
+                wasted = adv is None
+                pygame.draw.line(self.scr, DIM if wasted else RED, (gx(fire), ly + 2), (gx(fire), ly + lane_h - 4),
+                                 1 if wasted else 2)
             self.text(f"cyl{cyl+1}", x, ly + lane_h / 2 - 7, col, 12, "nw", bold=True)
             self.text(f"{t['last_inj_us'][cyl]/1000:.1f} ms  {t['last_adv_deg'][cyl]:+.0f}\u00b0",
                       x + w, ly + lane_h / 2 - 7, INK, 11, "ne")
-        self.text("bars = injector open    red = spark (fires twice / cycle)    grey = TDC",
+        self.text("bars = injector open    red = spark  dim = wasted spark    grey = TDC",
                   axx, y + h - 2, DIM, 10, "nw")
         if t["dfco"]:
             self.text("FUEL CUT", x + w, y - 2, CYAN, 13, "ne", bold=True)

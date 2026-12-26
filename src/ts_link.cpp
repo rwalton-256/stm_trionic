@@ -15,6 +15,9 @@
 #include "power.hpp"
 #include "settings.hpp"
 #include "fuel.hpp"
+#include "trace.hpp"
+#include "cylsync.hpp"
+#include <cstddef>
 
 namespace
 {
@@ -92,6 +95,9 @@ namespace
         if (page == 1) { size = sizeof(tune_page1); return reinterpret_cast<uint8_t*>(&tune_page1); }
         if (page == 2) { size = sizeof(fuel::tables); return reinterpret_cast<uint8_t*>(&fuel::tables); }
         if (page == 3) { size = sizeof(fuel::status_page); return reinterpret_cast<uint8_t*>(&fuel::status_page); }
+        if (page == 4) { size = sizeof(trace::control); return reinterpret_cast<uint8_t*>(&trace::control); }
+        if (page == 5) { size = sizeof(trace::ring); return reinterpret_cast<uint8_t*>(trace::ring); }
+        if (page == 6) { size = sizeof(trace::program); return reinterpret_cast<uint8_t*>(&trace::program); }
         size = 0; return nullptr;
     }
 
@@ -122,7 +128,9 @@ namespace
         o.stopped         = crank::status.stopped;
         o.advance         = tune_page1.advance;
         o.out_flags       = uint8_t((tune_page1.outputs_enable & 3) | (outputs::status.rev_limited ? 4 : 0)
-                                  | (crank::status.simulating ? 8 : 0)) | (fuel::status.dfco ? 0x10 : 0);
+                                  | (crank::status.simulating ? 8 : 0)) | (fuel::status.dfco ? 0x10 : 0)
+                          | (outputs::status.sequential_spark ? 0x20 : 0) | (outputs::status.sequential_fuel ? 0x40 : 0)
+                          | (cylsync::status.state == cylsync::State::Synced ? 0x80 : 0);
         o.pw_us           = tune_page1.inj_pw_us;
         o.sparks          = outputs::status.sparks;
         o.injections      = outputs::status.injections;
@@ -207,6 +215,17 @@ namespace
             uint16_t size; uint8_t* pg = page_ptr(rx[2], size);
             uint16_t off = u16(&rx[3]), n = u16(&rx[5]);
             if (!pg || off + n > size || len < 7 + n) return send_rc(s, RC_RANGE_ERR);
+            if (rx[2] == 5) return send_rc(s, RC_RANGE_ERR);                       // trace buffer: read-only
+            if (rx[2] == 6 && (trace::control.state == trace::ARMED || trace::control.state == trace::TRIGGERED
+                               || off + n > offsetof(trace::Program, cur_stage)))
+                return send_rc(s, RC_RANGE_ERR);                                  // program: not while armed
+            if (rx[2] == 4)                                                       // trace control: host block only
+            {
+                if (off + n > offsetof(trace::Control, state)) return send_rc(s, RC_RANGE_ERR);
+                memcpy(pg + off, &rx[7], n);
+                trace::apply();
+                return send_rc(s, RC_OK);
+            }
             memcpy(pg + off, &rx[7], n);
             return send_rc(s, RC_OK);
         }
@@ -296,6 +315,7 @@ static FreeRTOS::task<
     [](void*)
     {
         outputs::init();
+        trace::init();
         crank::init();
 
         Socket_t listener = FreeRTOS_socket(FREERTOS_AF_INET4, FREERTOS_SOCK_STREAM, FREERTOS_IPPROTO_TCP);

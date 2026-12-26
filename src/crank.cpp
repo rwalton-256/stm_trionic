@@ -4,6 +4,8 @@
 #include "crank.hpp"
 #include "outputs.hpp"
 #include "tune.hpp"
+#include "cylsync.hpp"
+#include "trace.hpp"
 
 namespace crank
 {
@@ -14,6 +16,7 @@ namespace crank
     static uint32_t rev_ticks;
     static uint8_t  overflows;
     static bool     have_first_edge;
+    static uint32_t wraps;               // TIM3 overflows since boot, for 32-bit timestamps
 
     // Internal crank simulator (TIM7): when tune "sim rpm" is non-zero, the real PA6 capture
     // is ignored and a perfect 60-2 tooth train is fed straight into the decoder.
@@ -23,6 +26,7 @@ namespace crank
     static void lose_sync()
     {
         outputs::stop();
+        cylsync::reset();                // no crank angle -> no cylinder phase either
         if (status.synced) status.sync_losses++;
         status.synced = false;
         status.tooth  = 0;
@@ -31,6 +35,8 @@ namespace crank
 
     void init()
     {
+        cylsync::verdict_hook = [](uint8_t v, uint8_t cyl) { trace::log(trace::CH_VERDICT, v, now32(), cyl); };
+
         __HAL_RCC_TIM3_CLK_ENABLE();
 
         GPIO_InitTypeDef g{};
@@ -47,6 +53,21 @@ namespace crank
         TIM3->CCMR1 = (1u << TIM_CCMR1_CC1S_Pos) | (0x3u << TIM_CCMR1_IC1F_Pos); // TI1, light filter
         TIM3->CCER  = TIM_CCER_CC1E;                                              // rising edge
         TIM3->DIER  = TIM_DIER_CC1IE | TIM_DIER_UIE;
+
+        // Combustion lines from the DI cassette (B+ pulse when the cylinder burned), through the
+        // 39k/10k dividers: PB0 = TIM3_CH3 (pin 17, cyl 1/2), PB1 = TIM3_CH4 (pin 18, cyl 3/4).
+        // Captured on the same 1 MHz clock as the crank teeth; see cylsync.hpp.
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        g.Pin       = GPIO_PIN_0 | GPIO_PIN_1;
+        g.Alternate = GPIO_AF2_TIM3;
+        HAL_GPIO_Init(GPIOB, &g);
+        TIM3->CCMR2 = (1u << TIM_CCMR2_CC3S_Pos) | (0x3u << TIM_CCMR2_IC3F_Pos)    // TI3, light filter
+                    | (1u << TIM_CCMR2_CC4S_Pos) | (0x3u << TIM_CCMR2_IC4F_Pos);   // TI4, light filter
+        // Both edges (CCxP + CCxNP): the ISR reads the pin to tell rise from fall. Pulse width and
+        // any ringing go to the trace; cylsync only acts on rises.
+        TIM3->CCER |= TIM_CCER_CC3E | TIM_CCER_CC3P | TIM_CCER_CC3NP
+                    | TIM_CCER_CC4E | TIM_CCER_CC4P | TIM_CCER_CC4NP;
+        TIM3->DIER |= TIM_DIER_CC3IE | TIM_DIER_CC4IE;
         TIM3->EGR   = TIM_EGR_UG;
         TIM3->SR    = 0;
 
@@ -66,6 +87,31 @@ namespace crank
         HAL_NVIC_SetPriority(TIM7_IRQn, 1, 0);
         HAL_NVIC_EnableIRQ(TIM7_IRQn);
         TIM7->CR1  = TIM_CR1_ARPE | TIM_CR1_CEN;    // ARR changes take effect next period
+    }
+
+    // A 16-bit TIM3 value as 32-bit time. wrap_pending: the overflow interrupt for the current
+    // wrap hasn't been handled yet, so a value from the bottom half of the count belongs after it.
+    static inline uint32_t stamp(uint16_t cnt, bool wrap_pending)
+    {
+        uint32_t w = wraps + ((wrap_pending && cnt < 0x8000) ? 1u : 0u);
+        return (w << 16) | cnt;
+    }
+
+    uint32_t now32()
+    {
+        uint16_t cnt = uint16_t(TIM3->CNT);
+        return stamp(cnt, (TIM3->SR & TIM_SR_UIF) != 0);
+    }
+
+    // One combustion-line capture. `level` is the pin read in the ISR (after the edge);
+    // `lost` = overcapture, an earlier edge was overwritten (pulse shorter than the ISR delay).
+    // Trace val: 0 fall, 1 rise, 2 edge lost (time is the later edge). cylsync acts on 1 and 2.
+    static inline void comb_capture(cylsync::Line line, uint32_t t, bool level, bool lost)
+    {
+        uint8_t v = lost ? 2 : uint8_t(level);
+        trace::log(line == cylsync::LINE_12 ? trace::CH_COMB12 : trace::CH_COMB34, v, t);
+        if (lost) status.comb_lost_edges++;
+        if (v) cylsync::on_edge(line, t);
     }
 
     static inline void on_tooth(uint16_t capture)
@@ -119,11 +165,16 @@ namespace crank
 
 extern "C" void TIM3_IRQHandler()
 {
-    uint32_t sr = TIM3->SR & TIM3->DIER;   // only sources we enabled (capture is off while simulating)
+    uint32_t sr  = TIM3->SR & TIM3->DIER;   // only sources we enabled (CC1 is off while simulating)
+    bool     uif = (sr & TIM_SR_UIF) != 0;
+    bool     wrapped = false;
 
-    auto on_wrap = []()
+    auto on_wrap = [&]()
     {
+        if (!uif || wrapped) return;
+        wrapped = true;
         TIM3->SR = ~TIM_SR_UIF;
+        crank::wraps++;
         if (crank::overflows < 255) crank::overflows++;
         if (crank::overflows >= 2)               // ~131 ms with no tooth: engine stopped
         {
@@ -133,18 +184,45 @@ extern "C" void TIM3_IRQHandler()
         }
     };
 
+    // With a capture and the wrap both pending, a capture in the bottom half of the count
+    // happened after the wrap, so the wrap is handled first.
     if (sr & TIM_SR_CC1IF)
     {
         uint16_t ccr = uint16_t(TIM3->CCR1);     // reading CCR1 clears CC1IF
-        // Both pending: if the capture is in the bottom half of the count, the wrap came first.
-        bool wrap_first = (sr & TIM_SR_UIF) && ccr < 0x8000;
-        if (wrap_first) on_wrap();
+        if (uif && ccr < 0x8000) on_wrap();
+        uint32_t t = crank::stamp(ccr, uif && !wrapped);
         crank::on_tooth(ccr);
-        if ((sr & TIM_SR_UIF) && !wrap_first) on_wrap();
+        trace::log(trace::CH_CRANK, 1, t, crank::status.tooth);
     }
-    else if (sr & TIM_SR_UIF)
+    if (sr & TIM_SR_CC3IF)
     {
-        on_wrap();
+        uint16_t ccr = uint16_t(TIM3->CCR3);     // pin 17: cylinders 1/2
+        if (uif && ccr < 0x8000) on_wrap();
+        uint32_t t = crank::stamp(ccr, uif && !wrapped);
+        crank::comb_capture(cylsync::LINE_12, t, (GPIOB->IDR & GPIO_PIN_0) != 0, (TIM3->SR & TIM_SR_CC3OF) != 0);
+        TIM3->SR = ~TIM_SR_CC3OF;
+    }
+    if (sr & TIM_SR_CC4IF)
+    {
+        uint16_t ccr = uint16_t(TIM3->CCR4);     // pin 18: cylinders 3/4
+        if (uif && ccr < 0x8000) on_wrap();
+        uint32_t t = crank::stamp(ccr, uif && !wrapped);
+        crank::comb_capture(cylsync::LINE_34, t, (GPIOB->IDR & GPIO_PIN_1) != 0, (TIM3->SR & TIM_SR_CC4OF) != 0);
+        TIM3->SR = ~TIM_SR_CC4OF;
+    }
+    on_wrap();
+
+    // sync state changes, as level channels
+    static bool    was_synced;
+    static uint8_t was_cyl;
+    bool    syn = crank::status.synced;
+    uint8_t cyl = uint8_t(cylsync::status.state);
+    if (syn != was_synced || cyl != was_cyl)
+    {
+        uint32_t t = crank::now32();
+        if (syn != was_synced) trace::log(trace::CH_CRANK_SYNC, syn, t);
+        if (cyl != was_cyl)    trace::log(trace::CH_CYL_SYNC, cyl, t);
+        was_synced = syn; was_cyl = cyl;
     }
 }
 

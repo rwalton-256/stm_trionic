@@ -31,15 +31,29 @@ extern TIM_TypeDef sim_tim1, sim_tim3, sim_tim4, sim_tim7;
 #define TIM_CR1_ARPE         (1u << 7)
 #define TIM_DIER_UIE         (1u << 0)
 #define TIM_DIER_CC1IE       (1u << 1)
+#define TIM_DIER_CC3IE       (1u << 3)
+#define TIM_DIER_CC4IE       (1u << 4)
 #define TIM_SR_UIF           (1u << 0)
 #define TIM_SR_CC1IF         (1u << 1)
+#define TIM_SR_CC3IF         (1u << 3)
+#define TIM_SR_CC4IF         (1u << 4)
+#define TIM_SR_CC3OF         (1u << 11)
+#define TIM_SR_CC4OF         (1u << 12)
 #define TIM_EGR_UG           (1u << 0)
 #define TIM_CCER_CC1E        (1u << 0)
 #define TIM_CCER_CC2E        (1u << 4)
 #define TIM_CCER_CC3E        (1u << 8)
 #define TIM_CCER_CC4E        (1u << 12)
+#define TIM_CCER_CC3P        (1u << 9)
+#define TIM_CCER_CC3NP       (1u << 11)
+#define TIM_CCER_CC4P        (1u << 13)
+#define TIM_CCER_CC4NP       (1u << 15)
 #define TIM_CCMR1_CC1S_Pos   0
 #define TIM_CCMR1_IC1F_Pos   4
+#define TIM_CCMR2_CC3S_Pos   0
+#define TIM_CCMR2_IC3F_Pos   4
+#define TIM_CCMR2_CC4S_Pos   8
+#define TIM_CCMR2_IC4F_Pos   12
 #define TIM_BDTR_MOE         (1u << 15)
 
 // ---------------- cycle counter ----------------
@@ -108,6 +122,7 @@ inline void __enable_irq() {}
 #define __HAL_RCC_TIM4_CLK_ENABLE()
 #define __HAL_RCC_TIM7_CLK_ENABLE()
 #define __HAL_RCC_GPIOA_CLK_ENABLE()
+#define __HAL_RCC_GPIOB_CLK_ENABLE()
 #define __HAL_RCC_GPIOC_CLK_ENABLE()
 #define __HAL_RCC_GPIOD_CLK_ENABLE()
 #define __HAL_RCC_GPIOE_CLK_ENABLE()

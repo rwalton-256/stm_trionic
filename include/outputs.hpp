@@ -20,6 +20,8 @@ namespace outputs
         volatile uint16_t spark_pulses;    // trigger pulses actually completed in hardware (per channel)
         volatile uint16_t inj_pulses;      // injector pulses actually completed in hardware (per channel)
         volatile bool     rev_limited;
+        volatile bool     sequential_spark;   // last tooth scheduled sequential spark
+        volatile bool     sequential_fuel;    // last tooth scheduled sequential injection
     };
     extern Status status;
 

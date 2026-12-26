@@ -4,9 +4,12 @@
 #include "crank.hpp"
 #include "sensors.hpp"
 #include "tune.hpp"
+#include "trace.hpp"
 
 namespace fuel
 {
+    constexpr float WB_SETTLE_S = 3.0f;    // wideband in range this long before closed loop
+
     Tables tables{};
     Status status{};
     StatusPage status_page{};
@@ -139,8 +142,15 @@ namespace fuel
 
         // ---- closed loop (frozen while fuel is cut: nothing to measure, don't wind up) ----
         float afr_meas = float(s.afr_x10) / 10.0f;
-        bool  wb_ok = afr_meas > 9.0f && afr_meas < 19.0f;
-        bool  cl = (t.cl_enable & 1) && !crank && !dfco && wb_ok && rpm >= float(t.cl_min_rpm) && warm;
+        // In range for a few seconds in a row. An Innovate LC-2 holds its outputs at 0 V (7.35 AFR
+        // with the default scaling) while the sensor heats and on any error, so out-of-range means
+        // "not ready"; the hold time stops a reading that's just coming alive from being trusted.
+        static float wb_good_s = 0.0f;
+        bool  wb_in = afr_meas > 9.0f && afr_meas < 19.0f;
+        wb_good_s = wb_in ? std::fmin(wb_good_s + dt, 60.0f) : 0.0f;
+        bool  wb_ok = wb_good_s >= WB_SETTLE_S;
+        // Closed-loop trim runs cold too; only table learning waits for a warm engine.
+        bool  cl = (t.cl_enable & 1) && !crank && !dfco && wb_ok && rpm >= float(t.cl_min_rpm);
         float lim = float(t.trim_limit_pct) / 100.0f;
         if (cl)
         {
@@ -148,7 +158,7 @@ namespace fuel
             trim += float(t.cl_gain_x100) / 100.0f * err * dt;
             trim = std::fmin(std::fmax(trim, 1.0f - lim), 1.0f + lim);
         }
-        bool learning = cl && (t.cl_enable & 2);
+        bool learning = cl && warm && (t.cl_enable & 2);   // never learn VE off a cold engine
         if (learning)
         {
             float amount = float(t.learn_rate_x100) / 100.0f * (trim - 1.0f) * dt;
@@ -170,7 +180,10 @@ namespace fuel
             pw = fuel_kg / float(t.squirts_per_cycle ? t.squirts_per_cycle : 1) / flow * 1e6f + dead_us;
         }
 
-        status.pw_us          = uint16_t(std::fmin(std::fmax(pw, 0.0f), 60000.0f));
+        uint16_t pw_new = uint16_t(std::fmin(std::fmax(pw, 0.0f), 60000.0f));
+        if (pw_new != status.pw_us) trace::log(trace::CH_FUEL, 0, crank::now32(), pw_new);
+        status.pw_us          = pw_new;
+        status.dead_us        = uint16_t(std::fmin(std::fmax(dead_us, 0.0f), 60000.0f));
         status.ve_x10         = uint16_t(ve_pct * 10.0f);
         status.afr_target_x10 = uint16_t(afr_tgt * 10.0f);
         status.trim_x1000     = int16_t(trim * 1000.0f);
